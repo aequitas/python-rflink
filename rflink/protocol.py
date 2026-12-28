@@ -45,6 +45,7 @@ rflink_log = None
 TIMEOUT = timedelta(seconds=5)
 DEFAULT_TCP_KEEPALIVE_INTERVAL = 20
 DEFAULT_TCP_KEEPALIVE_COUNT = 3
+MAX_LOG_BYTES = 128
 
 
 class ProtocolBase(asyncio.Protocol):
@@ -63,7 +64,7 @@ class ProtocolBase(asyncio.Protocol):
         """Initialize class."""
         self.loop = get_or_create_event_loop(loop)
         self.packet = ""
-        self.buffer = ""
+        self.buffer = b""
         self.packet_callback = None  # type: Optional[Callable[[PacketType], None]]
         self.disconnect_callback = disconnect_callback
         self.keepalive = keepalive
@@ -97,25 +98,31 @@ class ProtocolBase(asyncio.Protocol):
                 )
 
     def data_received(self, data: bytes) -> None:
-        """Add incoming data to buffer."""
-        try:
-            decoded_data = data.decode()
-        except UnicodeDecodeError:
-            invalid_data = data.decode(errors="replace")
-            log.warning("Error during decode of data, invalid data: %s", invalid_data)
-        else:
-            log.debug("received data: %s", decoded_data.strip())
-            self.buffer += decoded_data
-            self.handle_lines()
+        """Buffer bytes until a complete packet is available."""
+        self.buffer += data
+        self.handle_lines()
 
     def handle_lines(self) -> None:
-        """Assemble incoming data into per-line packets."""
-        while "\r\n" in self.buffer:
-            line, self.buffer = self.buffer.split("\r\n", 1)
+        """Decode each complete line independently of transport read boundaries."""
+        lines = self.buffer.split(b"\r\n")
+        self.buffer = lines.pop()
+        for raw_line in lines:
+            try:
+                line = raw_line.decode()
+            except UnicodeDecodeError:
+                log.warning(
+                    "failed to decode packet (%d bytes): %r",
+                    len(raw_line),
+                    raw_line[:MAX_LOG_BYTES],
+                    exc_info=True,
+                )
+                continue
+
             if valid_packet(line):
+                log.debug("received data: %s", line)
                 self.handle_raw_packet(line)
             else:
-                log.warning("dropping invalid data: %s", line)
+                log.warning("dropping invalid data: %r", raw_line[:MAX_LOG_BYTES])
 
     def handle_raw_packet(self, raw_packet: str) -> None:
         """Handle one raw incoming packet."""
@@ -173,11 +180,13 @@ class PacketHandling(ProtocolBase):
         if rflink_log:
             print(raw_packet, file=rflink_log)
             rflink_log.flush()
-        packet = None  # type: Optional[PacketType]
         try:
             packet = decode_packet(raw_packet)
-        except BaseException:
-            log.exception("failed to parse packet data: %s", raw_packet)
+        except (ValueError, KeyError, IndexError, OverflowError):
+            log.exception(
+                "failed to parse packet data: %r", raw_packet.encode()[:MAX_LOG_BYTES]
+            )
+            return
 
         log.debug("decoded packet: %s", packet)
 
