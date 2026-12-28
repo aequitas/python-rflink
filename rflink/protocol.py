@@ -141,8 +141,8 @@ class ProtocolBase(asyncio.Protocol):
 
     def connection_lost(self, exc: Optional[Exception]) -> None:
         """Log when connection is closed, if needed call callback."""
-        if exc:
-            log.exception("disconnected due to exception")
+        if exc is not None:
+            log.error("disconnected due to exception", exc_info=exc)
         else:
             log.info("disconnected because of close/abort.")
         if self.disconnect_callback:
